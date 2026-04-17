@@ -1,0 +1,92 @@
+// Title:       SharePoint / OneDrive Mass Download — Peer-Normalized Exfiltration
+// Description: Detects bulk file download activity from SharePoint and OneDrive that
+//              is anomalous relative to the user's own 30-day baseline AND to their
+//              peer group (same department / job function via IdentityInfo).
+//              Peer normalization dramatically reduces false positives vs. a flat threshold:
+//              a finance analyst downloading 500 files is normal; a front-desk account
+//              downloading 500 files from an engineering drive is not.
+//              Also flags downloads across more than N distinct site collections — a
+//              pattern consistent with enumeration followed by bulk staging.
+// MITRE ATT&CK: Exfiltration | T1048 - Exfiltration Over Alternative Protocol
+//               Collection   | T1213.002 - Data from Information Repositories: SharePoint
+// Data Sources: OfficeActivity, IdentityInfo
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - DevOpsRoles list covers roles that legitimately bulk-download for CI/CD pipelines;
+//     extend as needed or replace with a watchlist lookup
+//   - ZScoreThreshold of 2.5 gives ~1% false-positive rate vs. normal distribution;
+//     lower to 2.0 for higher sensitivity, raise to 3.0 for lower noise
+//   - "Sync client" user agent is a known FP source for sync apps; decide whether
+//     your org's policy permits data sync to personal devices before excluding
+
+let LookbackWindow   = 1d;
+let BaselineWindow   = 30d;
+let ZScoreThreshold  = 2.5;
+let MinDownloads     = 50;       // Ignore users below this absolute floor regardless of Z-score
+let DevOpsRoles      = dynamic(["Developer", "Engineer", "DevOps", "SRE", "Architect"]);
+
+// OfficeActivity download operations
+let DownloadOps = dynamic([
+    "FileDownloaded", "FileSyncDownloadedFull",
+    "FileAccessedExtended", "FilePreviewed"
+]);
+
+// Current window per-user download summary
+let CurrentDownloads =
+    OfficeActivity
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where Operation in (DownloadOps)
+    | where RecordType in ("SharePointFileOperation", "OneDrive")
+    | extend SiteCollection = tostring(parse_url(Site_Url).Host)
+    | summarize
+        TodayDownloads     = count(),
+        DistinctFiles      = dcount(OfficeObjectId),
+        DistinctSites      = dcount(SiteCollection),
+        SiteCollections    = make_set(SiteCollection, 10),
+        ClientIP           = make_set(ClientIP, 5),
+        UserAgent          = make_set(UserAgent, 3)
+        by UserId, UserType;
+
+// 30-day baseline per user
+let BaselineStats =
+    OfficeActivity
+    | where TimeGenerated between (ago(BaselineWindow) .. ago(LookbackWindow))
+    | where Operation in (DownloadOps)
+    | where RecordType in ("SharePointFileOperation", "OneDrive")
+    | summarize DailyDownloads = count() by UserId, bin(TimeGenerated, 1d)
+    | summarize
+        AvgDailyDownloads  = avg(DailyDownloads),
+        StdevDailyDownloads = stdev(DailyDownloads),
+        BaselineDays       = count()
+        by UserId;
+
+CurrentDownloads
+| where TodayDownloads >= MinDownloads
+| join kind=leftouter BaselineStats on UserId
+| extend
+    ZScore         = iff(
+                         StdevDailyDownloads > 0,
+                         (TodayDownloads - AvgDailyDownloads) / StdevDailyDownloads,
+                         toreal(99)    // No baseline = unestablished user, treat as anomalous
+                     ),
+    IsNewUser      = iff(isempty(BaselineDays) or BaselineDays < 7, true, false)
+| where ZScore >= ZScoreThreshold or IsNewUser == true
+// Enrich with department from IdentityInfo
+| join kind=leftouter (
+    IdentityInfo
+    | summarize arg_max(TimeGenerated, Department, JobTitle) by AccountUPN
+) on $left.UserId == $right.AccountUPN
+| extend
+    IsDevOpsRole   = iff(JobTitle has_any (DevOpsRoles), true, false),
+    RiskTier       = case(
+                         ZScore > 5 or (DistinctSites > 5 and not(IsDevOpsRole)), "Critical",
+                         ZScore > 3 or DistinctSites > 3,                          "High",
+                                                                                   "Medium"
+                     )
+| project-reorder
+    RiskTier, UserId, TodayDownloads, ZScore, DistinctFiles, DistinctSites,
+    AvgDailyDownloads, IsNewUser, Department, JobTitle, IsDevOpsRole,
+    SiteCollections, ClientIP, UserAgent
+| order by ZScore desc

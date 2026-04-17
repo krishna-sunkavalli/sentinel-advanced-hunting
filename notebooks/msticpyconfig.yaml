@@ -1,0 +1,24 @@
+## MSTICPy Configuration for local Sentinel connection
+## Fill in your workspace details below, then run the notebook.
+## Get these values from: Azure Portal → Log Analytics Workspace → Overview / Properties
+
+AzureSentinel:
+  Workspaces:
+    Default:
+      WorkspaceId: "<YOUR-WORKSPACE-ID>"
+      TenantId: "<YOUR-TENANT-ID>"
+      SubscriptionId: "<YOUR-SUBSCRIPTION-ID>"
+      ResourceGroup: "<YOUR-RESOURCE-GROUP>"
+      WorkspaceName: "<YOUR-WORKSPACE-NAME>"
+
+# Authentication: uses Azure CLI credentials if you have run `az login`
+# Falls back to device-code interactive auth if CLI session is not present.
+Azure:
+  auth_methods:
+    - cli
+    - devicecode
+  cloud: global
+
+QueryDefinitions:
+  Default:
+    - ~/msticpy/queries

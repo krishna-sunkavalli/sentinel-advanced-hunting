@@ -1,0 +1,94 @@
+// Title:       Suspicious Email Forwarding Rules — External Exfiltration Setup
+// Description: Detects inbox rules created to automatically forward, redirect, or
+//              move email to external addresses or domains not in the organization's
+//              accepted domain list. These rules are a primary BEC (Business Email
+//              Compromise) technique: attackers create them immediately after compromise
+//              to maintain persistent mail access even after the account password is reset.
+//              Also surfaces rules that redirect mail to folders (delete/archive) —
+//              used to hide responses to the attacker's phishing emails from the victim.
+// MITRE ATT&CK: Collection   | T1114.003 - Email Collection: Email Forwarding Rule
+//               Exfiltration | T1048 - Exfiltration Over Alternative Protocol
+// Data Sources: OfficeActivity
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - AcceptedDomains should be populated from your tenant's accepted domain list;
+//     in production, replace with _GetWatchlist('accepted-domains') | project SearchKey
+//   - MoveToFolder rules (RSS feeds, Junk, Deleted Items) are high FP from users
+//     organizing their own mailbox; focus on DeleteMessage and external ForwardTo first
+//   - Rules created immediately after a password change or suspicious sign-in are
+//     highest priority — cross-reference with AuditLogs for password change events
+
+let LookbackWindow   = 14d;
+// Replace with your org's accepted domains or use a watchlist:
+// let AcceptedDomains = _GetWatchlist('accepted-domains') | project SearchKey;
+let AcceptedDomains  = dynamic(["contoso.com", "contoso.onmicrosoft.com"]);
+
+OfficeActivity
+| where TimeGenerated >= ago(LookbackWindow)
+| where Operation in (
+    "New-InboxRule",
+    "Set-InboxRule",
+    "UpdateInboxRules"
+  )
+| extend
+    RuleParams = parse_json(Parameters)
+// Parse rule action fields
+| extend
+    ForwardTo              = tostring(RuleParams[?(@.Name == "ForwardTo")].Value),
+    ForwardAsAttachmentTo  = tostring(RuleParams[?(@.Name == "ForwardAsAttachmentTo")].Value),
+    RedirectTo             = tostring(RuleParams[?(@.Name == "RedirectTo")].Value),
+    DeleteMessage          = tostring(RuleParams[?(@.Name == "DeleteMessage")].Value),
+    MoveToFolder           = tostring(RuleParams[?(@.Name == "MoveToFolder")].Value),
+    CopyToFolder           = tostring(RuleParams[?(@.Name == "CopyToFolder")].Value),
+    RuleName               = tostring(RuleParams[?(@.Name == "Name")].Value),
+    SubjectContains        = tostring(RuleParams[?(@.Name == "SubjectContainsWords")].Value)
+| extend
+    AllForwardTargets = strcat(ForwardTo, " ", ForwardAsAttachmentTo, " ", RedirectTo)
+// Extract email domains from forward targets
+| extend ForwardDomains = extract_all(@"@([\w\-\.]+\.\w+)", AllForwardTargets)
+| mv-expand ForwardDomain = ForwardDomains
+| extend ForwardDomain = tostring(ForwardDomain)
+| extend
+    IsExternalForward  = iff(
+                             isnotempty(ForwardDomain) and
+                             ForwardDomain !in (AcceptedDomains),
+                             true, false),
+    IsDeleteRule       = iff(DeleteMessage == "True", true, false),
+    IsHidingRule       = iff(
+                             MoveToFolder has_any ("Deleted", "RSS", "Junk", "Archive"),
+                             true, false)
+| where IsExternalForward == true or IsDeleteRule == true
+| extend RiskTier = case(
+    IsExternalForward and IsDeleteRule,         "Critical",  // Forward + delete = active exfil + concealment
+    IsExternalForward,                          "High",
+    IsDeleteRule,                               "Medium",
+                                                "Low"
+  )
+// Check if there was a suspicious sign-in or password change in the prior 24h
+| join kind=leftouter (
+    AuditLogs
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where OperationName in ("Reset user password", "Change user password",
+                               "Update user", "Disable account")
+    | extend UserUPN = tostring(TargetResources[0].userPrincipalName)
+    | project PasswordEventTime = TimeGenerated, UserUPN, PasswordOp = OperationName
+) on $left.UserId == $right.UserUPN
+| extend HoursAfterPasswordEvent = datetime_diff('hour', TimeGenerated, PasswordEventTime)
+| extend PostCompromiseCreate = iff(
+    isnotempty(PasswordEventTime) and HoursAfterPasswordEvent >= 0
+    and HoursAfterPasswordEvent <= 24, true, false)
+| summarize
+    RulesCreated          = count(),
+    RuleNames             = make_set(RuleName, 5),
+    ExternalForwardTargets = make_set(AllForwardTargets, 5),
+    SubjectFilters        = make_set(SubjectContains, 5),
+    PostCompromiseCreate  = max(PostCompromiseCreate),
+    FirstSeen             = min(TimeGenerated),
+    LastSeen              = max(TimeGenerated)
+    by UserId, RiskTier, ClientIP, IsExternalForward, IsDeleteRule
+| project-reorder
+    RiskTier, UserId, IsExternalForward, IsDeleteRule, PostCompromiseCreate,
+    RuleNames, ExternalForwardTargets, SubjectFilters, ClientIP, FirstSeen, LastSeen
+| order by RiskTier asc, PostCompromiseCreate desc

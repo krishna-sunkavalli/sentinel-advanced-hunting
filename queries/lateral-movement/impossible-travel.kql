@@ -1,0 +1,88 @@
+// Title:       Impossible Travel — UEBA-Enriched with Entity Risk Scoring
+// Description: Detects sign-in pairs from the same user to geographically inconsistent
+//              locations within a window that makes physical travel impossible. Enriched
+//              with UEBA entity risk scores and behavioral anomaly reasons to surface
+//              context directly in the hunting result — no pivoting required.
+//              Adds a travel speed estimate (km/h) based on public IP geolocation.
+//              Separates confirmed-by-MFA legs from non-MFA legs as a risk signal.
+// MITRE ATT&CK: Lateral Movement | T1078 - Valid Accounts
+// Data Sources: SignInLogs, BehaviorAnalytics
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - MaxKmhThreshold: 900 km/h is approximately commercial flight speed; lower to 500
+//     to flag faster-than-aircraft anomalies only (reduces false positives from VPN geolocation lag)
+//   - KnownVPNCountries: populate with countries your org's VPN exits in, then filter them out
+//   - Guests and service accounts commonly trip this rule — filter with UserType != "Guest"
+//     and exclude known automation UPNs via watchlist
+
+let LookbackWindow   = 1d;
+let MaxKmhThreshold  = 900.0;   // km/h — flag travel faster than commercial aircraft
+let KnownVPNExitCountries = dynamic([]); // Add VPN exit countries: e.g., dynamic(["US","NL","SG"])
+
+// Approximate average km per degree of latitude for distance calculation
+// Using simplified equirectangular formula (good enough for anomaly detection)
+let Logins =
+    SignInLogs
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where ResultType == 0
+    | where UserType != "Guest"
+    | extend
+        Lat          = toreal(LocationDetails.geoCoordinates.latitude),
+        Lon          = toreal(LocationDetails.geoCoordinates.longitude),
+        CountryCode  = tostring(LocationDetails.countryOrRegion),
+        City         = tostring(LocationDetails.city),
+        MFAResult    = tostring(AuthenticationDetails[0].authenticationStepResultDetail),
+        HasMFA       = iff(AuthenticationRequirement == "multiFactorAuthentication", true, false)
+    | where isnotempty(Lat) and isnotempty(Lon)
+    | where CountryCode !in (KnownVPNExitCountries)
+    | project TimeGenerated, UserPrincipalName, IPAddress,
+              CountryCode, City, Lat, Lon, HasMFA, ResourceDisplayName;
+
+Logins
+| join kind=inner (
+    Logins
+    | project-rename
+        TimeGenerated2 = TimeGenerated,
+        IPAddress2     = IPAddress,
+        CountryCode2   = CountryCode,
+        City2          = City,
+        Lat2           = Lat,
+        Lon2           = Lon,
+        HasMFA2        = HasMFA
+) on UserPrincipalName
+| where TimeGenerated2 > TimeGenerated
+| where CountryCode != CountryCode2
+| extend
+    TimeDeltaHours = toreal(datetime_diff('minute', TimeGenerated2, TimeGenerated)) / 60.0,
+    // Haversine-approximated distance in km
+    DistanceKm     = round(
+                         sqrt(
+                             pow((Lat2 - Lat) * 111.0, 2) +
+                             pow((Lon2 - Lon) * 111.0 * cos(radians((Lat + Lat2) / 2)), 2)
+                         ), 0)
+| extend SpeedKmh = iff(TimeDeltaHours > 0, round(DistanceKm / TimeDeltaHours, 0), toreal(0))
+| where SpeedKmh > MaxKmhThreshold
+// Enrich with UEBA entity risk
+| join kind=leftouter (
+    BehaviorAnalytics
+    | where TimeGenerated >= ago(LookbackWindow)
+    | summarize
+        UEBARisk    = max(InvestigationPriority),
+        UEBAReasons = make_set(Reasons, 5)
+        by UserPrincipalName
+) on UserPrincipalName
+| extend
+    MFADropped      = iff(HasMFA == true and HasMFA2 == false, true, false),
+    RiskTier        = case(
+                          UEBARisk > 7 or (SpeedKmh > 5000 and MFADropped), "Critical",
+                          UEBARisk > 4 or SpeedKmh > 2000,                   "High",
+                                                                              "Medium"
+                      )
+| project-reorder
+    RiskTier, UserPrincipalName, SpeedKmh, DistanceKm, TimeDeltaHours,
+    CountryCode, City, IPAddress, HasMFA, TimeGenerated,
+    CountryCode2, City2, IPAddress2, HasMFA2, TimeGenerated2,
+    MFADropped, UEBARisk, UEBAReasons, ResourceDisplayName
+| order by SpeedKmh desc

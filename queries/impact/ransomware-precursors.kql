@@ -1,0 +1,108 @@
+// Title:       Ransomware Precursors — Multi-Signal Pre-Encryption Chain
+// Description: Detects the behavioral cluster that precedes most ransomware deployments:
+//              (1) Volume Shadow Copy deletion (vssadmin, wmic shadowcopy, diskshadow)
+//              (2) Backup catalog deletion (wbadmin)
+//              (3) Boot recovery disabled (bcdedit)
+//              (4) Mass file rename / extension-change patterns (early encryption)
+//              (5) Security tool termination
+//              Rather than alerting on any single indicator (high FP), this query scores
+//              each device across all signals and surfaces only those hitting multiple
+//              precursors within a 2-hour window — a pattern with near-zero benign explanation.
+// MITRE ATT&CK: Impact | T1490 - Inhibit System Recovery
+//               Impact | T1486 - Data Encrypted for Impact
+//               Defense Evasion | T1562.001 - Impair Defenses
+// Data Sources: DeviceProcessEvents, DeviceFileEvents
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - CorrelationWindowHours: 2 hours is appropriate for fast-moving ransomware actors;
+//     extend to 6 hours to catch slower, more stealthy pre-encryption activity
+//   - The bcdedit signal generates FPs from some system management tools; if your org
+//     uses bcdedit in deployment scripts, filter by AccountName != "SYSTEM" or by known svc accounts
+//   - FileRenameThreshold: 20 file renames in 5 minutes is conservative; lower in dev environments
+
+let LookbackWindow          = 1d;
+let CorrelationWindowHours  = 2;
+let FileRenameThreshold     = 20;
+
+// Signal 1: Shadow copy / backup destruction
+let ShadowCopyDeletion =
+    DeviceProcessEvents
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where (FileName =~ "vssadmin.exe"   and ProcessCommandLine has "delete")
+         or (FileName =~ "wmic.exe"       and ProcessCommandLine has "shadowcopy" and ProcessCommandLine has "delete")
+         or (FileName =~ "diskshadow.exe" and ProcessCommandLine has "delete")
+         or (FileName =~ "wbadmin.exe"    and ProcessCommandLine has "delete")
+    | extend Signal = "ShadowCopyDeletion", SignalWeight = 3
+    | project TimeGenerated, DeviceId, DeviceName, AccountName, Signal, SignalWeight,
+              Detail = ProcessCommandLine;
+
+// Signal 2: Boot recovery disabled (prevents OS recovery)
+let BootRecoveryDisabled =
+    DeviceProcessEvents
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where FileName =~ "bcdedit.exe"
+    | where ProcessCommandLine has_any ("recoveryenabled No", "bootstatuspolicy ignoreallfailures",
+                                        "safeboot", "default {current}")
+    | extend Signal = "BootRecoveryDisabled", SignalWeight = 2
+    | project TimeGenerated, DeviceId, DeviceName, AccountName, Signal, SignalWeight,
+              Detail = ProcessCommandLine;
+
+// Signal 3: Security tool killing
+let SecurityToolKilled =
+    DeviceProcessEvents
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where (FileName =~ "taskkill.exe" and ProcessCommandLine has_any
+                 ("MsMpEng", "msmpeng", "MBAMService", "cbengine", "CSFalcon",
+                  "SentinelAgent", "CylanceSvc", "AvastSvc", "avgnt"))
+         or (FileName =~ "net.exe" and ProcessCommandLine has_any
+                 ("stop WinDefend", "stop WdNisSvc", "stop wscsvc"))
+         or (FileName =~ "sc.exe"  and ProcessCommandLine has "delete" and
+             ProcessCommandLine has_any ("Defender", "MsMpSvc", "wscsvc"))
+    | extend Signal = "SecurityToolKilled", SignalWeight = 2
+    | project TimeGenerated, DeviceId, DeviceName, AccountName, Signal, SignalWeight,
+              Detail = ProcessCommandLine;
+
+// Signal 4: Mass file rename in short window (early encryption pattern)
+let MassFileRename =
+    DeviceFileEvents
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where ActionType == "FileRenamed"
+    | where FileName !endswith PreviousFileName   // Extension changed
+    | summarize
+        RenameCount   = count(),
+        Extensions    = make_set(tostring(extract(@"\.(\w+)$", 1, FileName)), 10)
+        by DeviceId, DeviceName, AccountName, bin(TimeGenerated, 5m)
+    | where RenameCount >= FileRenameThreshold
+    | extend Signal = "MassFileRename", SignalWeight = 3,
+             Detail = strcat(tostring(RenameCount), " renames; new extensions: ", tostring(Extensions))
+    | project TimeGenerated, DeviceId, DeviceName, AccountName, Signal, SignalWeight, Detail;
+
+// Union and correlate all signals per device within the window
+union ShadowCopyDeletion, BootRecoveryDisabled, SecurityToolKilled, MassFileRename
+| summarize
+    SignalTypes        = make_set(Signal, 10),
+    TotalWeight        = sum(SignalWeight),
+    DistinctSignals    = dcount(Signal),
+    Details            = make_set(Detail, 10),
+    AccountsInvolved   = make_set(AccountName, 5),
+    FirstSignal        = min(TimeGenerated),
+    LastSignal         = max(TimeGenerated)
+    by DeviceId, DeviceName
+| where DistinctSignals >= 2   // Require at least two different signal types
+| where datetime_diff('hour', LastSignal, FirstSignal) <= CorrelationWindowHours
+| extend
+    RiskTier       = case(
+                         DistinctSignals >= 4, "Critical",
+                         DistinctSignals >= 3, "High",
+                                               "Medium"
+                     ),
+    TimeToComplete = strcat(
+                         tostring(datetime_diff('minute', LastSignal, FirstSignal)),
+                         " min between first and last signal"
+                     )
+| project-reorder
+    RiskTier, DeviceName, DistinctSignals, TotalWeight, SignalTypes,
+    AccountsInvolved, Details, TimeToComplete, FirstSignal, LastSignal
+| order by DistinctSignals desc, TotalWeight desc

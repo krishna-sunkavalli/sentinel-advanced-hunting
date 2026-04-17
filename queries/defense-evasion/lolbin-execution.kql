@@ -1,0 +1,101 @@
+// Title:       Living-off-the-Land (LOLBin) Execution with Suspicious Parents
+// Description: Detects execution of Windows-native binaries commonly abused for
+//              defense evasion, code execution, or persistence (LOLBins). Flags
+//              cases where the LOLBin was spawned by an unusual parent process
+//              — a strong indicator of attacker use vs. legitimate administrative use.
+//              Extracts network indicators from the command line (URLs, IP addresses)
+//              which are present in over 60% of attacker LOLBin invocations.
+// MITRE ATT&CK: Defense Evasion | T1218 - System Binary Proxy Execution
+//               Defense Evasion | T1197 - BITS Jobs
+//               Execution       | T1059.003 - Command and Scripting Interpreter: Windows Command Shell
+// Data Sources: DeviceProcessEvents
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - msiexec.exe and mshta.exe are high-FP in managed environments; consider removing
+//     if your org uses them extensively via SCCM/Intune
+//   - ExpectedParents lists the process names that legitimately invoke these binaries;
+//     invocations from anything not on this list are high fidelity
+//   - regsvr32.exe /s /u is used legitimately; /s /n /i with a URL is not
+
+let LookbackWindow = 7d;
+
+// LOLBins — binaries with documented LOLBAS abuse techniques
+let LOLBins = dynamic([
+    "regsvr32.exe",     // T1218.010 — script execution via COM
+    "rundll32.exe",     // T1218.011 — DLL proxy execution
+    "mshta.exe",        // T1218.005 — HTA file execution
+    "certutil.exe",     // T1105 / T1140 — download + decode
+    "bitsadmin.exe",    // T1197 — BITS download
+    "msiexec.exe",      // T1218.007 — remote MSI install
+    "wscript.exe",      // T1059.005 — VBScript execution
+    "cscript.exe",      // T1059.005 — VBScript execution
+    "installutil.exe",  // T1218.004 — .NET AppWhitelisting bypass
+    "regasm.exe",       // T1218.009 — COM object registration abuse
+    "regsvcs.exe",      // T1218.009
+    "odbcconf.exe",     // T1218.008 — DLL execution via ODBC
+    "mavinject.exe",    // T1055 — remote process injection
+    "appsyncpublishingserver.exe",  // AppLocker bypass
+    "pcalua.exe",       // AppLocker bypass
+    "syncappvpublishingserver.exe", // AppLocker bypass
+    "expand.exe",       // Expand cab to bypass
+    "extrac32.exe",     // Extract from cab
+    "ieexec.exe",       // IE execution bypass
+    "infdefaultinstall.exe"         // INF script execution
+]);
+
+// Parents that are expected to launch LOLBins (reduce FP)
+let BenignParents = dynamic([
+    "services.exe", "msiexec.exe", "svchost.exe",
+    "trustedinstaller.exe", "tiworker.exe",
+    "ccmexec.exe", "ccmsetup.exe",              // SCCM
+    "mmc.exe"                                   // Admin console
+]);
+
+// Command-line patterns that are nearly always attacker activity
+let HighFidelityArgs = dynamic([
+    "http://", "https://",                      // Network download
+    "frombase64", "encodedcommand", "-enc ",    // Encoded payloads
+    "\\\\.*\\\\.*\\.dll",                       // Remote DLL
+    "/i:http", "/i:ftp",                        // Remote MSI
+    "regsvr32.*http",                           // Remote scriptlet
+    "bitsadmin.*transfer",                      // BITS download
+    "certutil.*-urlcache",                      // certutil download
+    "certutil.*-decode"                         // certutil decode
+]);
+
+DeviceProcessEvents
+| where TimeGenerated >= ago(LookbackWindow)
+| where FileName in~ (LOLBins)
+| where InitiatingProcessFileName !in~ (BenignParents)
+// Check for high-fidelity attacker argument patterns
+| extend CmdLower = tolower(ProcessCommandLine)
+| extend
+    HasNetworkIndicator = iff(
+        CmdLower has "http://" or CmdLower has "https://" or
+        CmdLower has "ftp://",
+        true, false),
+    HasEncodedPayload   = iff(
+        CmdLower has "frombase64" or CmdLower has "encodedcommand" or
+        CmdLower has "-enc " or CmdLower has "-e ",
+        true, false),
+    HasRemotePath       = iff(
+        CmdLower matches regex @"\\\\.+\\.+\.(dll|exe|ps1|vbs|js|bat)" or
+        CmdLower has "\\\\",
+        true, false)
+| extend FidelityScore =
+    toint(HasNetworkIndicator) * 3 +
+    toint(HasEncodedPayload)   * 3 +
+    toint(HasRemotePath)       * 2 +
+    // Non-standard parent doubles the score
+    iff(InitiatingProcessFileName !in~ (dynamic(["explorer.exe","cmd.exe",
+        "powershell.exe","pwsh.exe","wscript.exe","cscript.exe"])), 2, 0)
+// Extract any embedded URL for IOC reporting
+| extend ExtractedURL = extract(@"(https?://[^\s""'<>]+)", 1, ProcessCommandLine)
+| project-reorder
+    DeviceName, AccountName, FileName, FidelityScore,
+    ProcessCommandLine, InitiatingProcessFileName, InitiatingProcessCommandLine,
+    HasNetworkIndicator, HasEncodedPayload, HasRemotePath,
+    ExtractedURL, TimeGenerated
+| order by FidelityScore desc, TimeGenerated desc

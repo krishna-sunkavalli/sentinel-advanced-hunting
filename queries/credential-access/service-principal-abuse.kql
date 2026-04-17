@@ -1,0 +1,83 @@
+// Title:       Service Principal Abuse — Credential Add + Anomalous Sign-In
+// Description: Two-stage detection. Stage 1: finds service principals that had a new
+//              credential (secret or certificate) added in the last 7 days. Stage 2:
+//              correlates against AADServicePrincipalSignInLogs to identify sign-ins
+//              from those SPs that originated from IPs or ASNs with no prior history
+//              for that SP, or that occurred outside business hours. Effective at
+//              catching attacker-controlled SPs and post-compromise SP hijacking.
+// MITRE ATT&CK: Credential Access | T1528 - Steal Application Access Token
+//               Persistence    | T1098.001 - Account Manipulation: Additional Cloud Credentials
+// Data Sources: AuditLogs, AADServicePrincipalSignInLogs
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - Rotate this to 24h for NRT coverage of fresh credential adds
+//   - HighPrivilegeRoles should match your org's sensitive application role catalog
+//   - ASN mismatch is a strong signal — cloud infra providers (Azure, AWS, GCP) are
+//     expected; residential or VPN ASNs on headless service principals are not
+
+let LookbackWindow     = 7d;
+let BaselineLookback   = 30d;
+let BusinessHoursStart = 7;
+let BusinessHoursEnd   = 19;
+
+// Stage 1 — SPs that received new credentials
+let NewCredSPs =
+    AuditLogs
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where OperationName in (
+        "Add service principal credentials",
+        "Update service principal – Certificates and secrets management"
+      )
+    | extend
+        SPDisplayName  = tostring(TargetResources[0].displayName),
+        SPObjectId     = tostring(TargetResources[0].id),
+        ActorUPN       = tostring(InitiatedBy.user.userPrincipalName),
+        ActorIP        = tostring(InitiatedBy.user.ipAddress),
+        CredType       = tostring(parse_json(tostring(TargetResources[0].modifiedProperties))[0].newValue)
+    | project CredAddedAt = TimeGenerated, SPDisplayName, SPObjectId, ActorUPN, ActorIP, CredType;
+
+// Stage 2 — Baseline known sign-in ASNs for those SPs (before credential was added)
+let BaselineASNs =
+    AADServicePrincipalSignInLogs
+    | where TimeGenerated between (ago(BaselineLookback) .. ago(LookbackWindow))
+    | where ServicePrincipalId in ((NewCredSPs | project SPObjectId))
+    | summarize BaselineASNs = make_set(AutonomousSystemNumber, 20)
+        by ServicePrincipalId;
+
+// Stage 3 — Post-credential sign-ins from those SPs
+AADServicePrincipalSignInLogs
+| where TimeGenerated >= ago(LookbackWindow)
+| where ServicePrincipalId in ((NewCredSPs | project SPObjectId))
+| where ResultType == 0                    // Successful sign-ins only
+| join kind=inner  NewCredSPs on $left.ServicePrincipalId == $right.SPObjectId
+| join kind=leftouter BaselineASNs on $left.ServicePrincipalId == $right.ServicePrincipalId
+| extend
+    IsNewASN      = iff(
+                        isnotnull(BaselineASNs) and
+                        not(set_has_element(BaselineASNs, AutonomousSystemNumber)),
+                        true, false),
+    SignInHour    = hourofday(TimeGenerated),
+    IsAfterHours  = iff(hourofday(TimeGenerated) < BusinessHoursStart
+                        or hourofday(TimeGenerated) >= BusinessHoursEnd, true, false)
+| where IsNewASN == true or IsAfterHours == true
+| summarize
+    SignInCount        = count(),
+    UniqueIPs          = dcount(IPAddress),
+    SignInASNs         = make_set(AutonomousSystemNumber, 10),
+    SeenNewASN         = max(IsNewASN),
+    SeenAfterHours     = max(IsAfterHours),
+    FirstPostCredSignIn = min(TimeGenerated),
+    LastSignIn         = max(TimeGenerated)
+    by ServicePrincipalId, SPDisplayName, ActorUPN, CredType, CredAddedAt
+| extend
+    HoursAfterCredAdd = datetime_diff('hour', FirstPostCredSignIn, CredAddedAt),
+    AnomalyFlags      = strcat(
+                            iff(SeenNewASN == true,     "NewASN; ", ""),
+                            iff(SeenAfterHours == true, "AfterHours; ", "")
+                        )
+| project-reorder
+    SPDisplayName, AnomalyFlags, HoursAfterCredAdd, SignInCount, UniqueIPs,
+    SignInASNs, ActorUPN, CredType, CredAddedAt, FirstPostCredSignIn, LastSignIn
+| order by HoursAfterCredAdd asc

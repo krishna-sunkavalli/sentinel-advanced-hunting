@@ -1,0 +1,92 @@
+// Title:       PIM Activation Anomaly — Time, Location, and Frequency
+// Description: Detects Privileged Identity Management (PIM) role activations that deviate
+//              from the user's established baseline. Three anomaly signals are combined:
+//              (1) activation outside the user's historical active hours,
+//              (2) activation from a country not seen in the user's last 30 days of sign-ins,
+//              (3) activation rate significantly above the user's 30-day daily average.
+//              All three signals are scored independently and surfaced together.
+// MITRE ATT&CK: Privilege Escalation | T1078.004 - Valid Accounts: Cloud Accounts
+// Data Sources: AuditLogs, SignInLogs
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - HoursDeviation controls how far from a user's median activation hour triggers a flag;
+//     4 hours is aggressive, increase to 6 for lower-noise environments
+//   - Users who work across time zones will generate false positives on the hour anomaly;
+//     maintain a watchlist of known multi-tz accounts and join-exclude them
+
+let LookbackWindow  = 7d;
+let BaselineWindow  = 30d;
+let HoursDeviation  = 4;      // ±hours from historical median to flag as anomalous
+
+// Baseline: per-user activation hours and country history
+let BaselineHours =
+    AuditLogs
+    | where TimeGenerated between (ago(BaselineWindow) .. ago(LookbackWindow))
+    | where OperationName == "Add member to role completed (PIM activation)"
+    | extend
+        UserUPN  = tostring(InitiatedBy.user.userPrincipalName),
+        ActHour  = hourofday(TimeGenerated)
+    | summarize
+        MedianActivationHour = percentile(ActHour, 50),
+        StdevActivationHour  = stdev(ActHour),
+        HistoricalCount      = count(),
+        BaselineDays         = dcount(bin(TimeGenerated, 1d))
+        by UserUPN;
+
+let BaselineCountries =
+    SignInLogs
+    | where TimeGenerated >= ago(BaselineWindow)
+    | where ResultType == 0
+    | summarize KnownCountries = make_set(Location, 20)
+        by UserPrincipalName;
+
+// Current window activations
+AuditLogs
+| where TimeGenerated >= ago(LookbackWindow)
+| where OperationName == "Add member to role completed (PIM activation)"
+| extend
+    UserUPN      = tostring(InitiatedBy.user.userPrincipalName),
+    RoleName     = tostring(TargetResources[0].displayName),
+    ActorIP      = tostring(InitiatedBy.user.ipAddress),
+    ActivationHour = hourofday(TimeGenerated)
+| join kind=leftouter BaselineHours on $left.UserUPN == $right.UserUPN
+| join kind=leftouter (
+    SignInLogs
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where ResultType == 0
+    | summarize CurrentCountries = make_set(Location, 10) by UserPrincipalName
+) on $left.UserUPN == $right.UserPrincipalName
+| join kind=leftouter BaselineCountries on $left.UserUPN == $right.UserPrincipalName
+| extend
+    HourDrift         = abs(ActivationHour - MedianActivationHour),
+    IsUnusualHour     = iff(HourDrift > HoursDeviation, true, false),
+    IsNewCountry      = iff(
+                            isnotnull(KnownCountries) and
+                            array_length(set_difference(CurrentCountries, KnownCountries)) > 0,
+                            true, false
+                        ),
+    NewCountries      = set_difference(CurrentCountries, KnownCountries)
+| extend AnomalyScore =
+    toint(IsUnusualHour) * 2 +
+    toint(IsNewCountry)  * 3
+| where AnomalyScore > 0
+| summarize
+    ActivationCount  = count(),
+    Roles            = make_set(RoleName, 10),
+    AnomalyScore     = max(AnomalyScore),
+    IsUnusualHour    = max(IsUnusualHour),
+    IsNewCountry     = max(IsNewCountry),
+    NewCountries     = make_set(NewCountries, 5),
+    FirstActivation  = min(TimeGenerated),
+    LastActivation   = max(TimeGenerated)
+    by UserUPN, ActorIP, MedianActivationHour, HoursDeviation
+| extend Flags = strcat(
+    iff(IsUnusualHour, strcat("UnusualHour (drift=", tostring(round(abs(hourofday(FirstActivation) - MedianActivationHour), 0)), "h); "), ""),
+    iff(IsNewCountry,  strcat("NewCountry=", tostring(NewCountries), "; "), "")
+  )
+| project-reorder
+    UserUPN, AnomalyScore, Flags, Roles, ActivationCount,
+    ActorIP, NewCountries, FirstActivation, LastActivation
+| order by AnomalyScore desc

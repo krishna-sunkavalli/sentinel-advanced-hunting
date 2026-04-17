@@ -1,0 +1,107 @@
+// Title:       DNS Tunneling — Entropy, Query Length, and Beaconing Rate Anomalies
+// Description: Detects DNS-based data exfiltration and C2 tunneling using three
+//              independent statistical signals:
+//              (1) High subdomain label entropy (DGA-like or base64-encoded data)
+//              (2) Anomalously long subdomain strings (>40 chars, typical of data in labels)
+//              (3) High query rate to a single parent domain from a single host in a short window
+//              All three signals are scored and combined. A host hitting all three is a
+//              near-certain tunneling candidate. Single-signal hits are lower confidence
+//              but surfaced for human review.
+// MITRE ATT&CK: Exfiltration | T1048.003 - Exfiltration Over Alternative Protocol: DNS
+//               Command and Control | T1071.004 - Application Layer Protocol: DNS
+// Data Sources: DnsEvents (requires DNS connector or MDE DNS telemetry)
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - LongLabelThreshold: cloud CDNs (Akamai, CloudFront) use long random subdomains;
+//     maintain an allowlist of known CDN parent domains and join-exclude them
+//   - HighRateThreshold: adjust based on your DNS query volume; 200/10min is aggressive
+//     for most endpoints but may need raising in developer environments
+//   - The entropy function uses character frequency approximation; it will not catch
+//     tunneling that uses real-word dictionaries (but those are rare in practice)
+
+let LookbackWindow       = 1d;
+let LongLabelThreshold   = 40;     // Subdomain label chars above this = anomalous
+let HighRateThreshold    = 200;    // Queries to a single parent domain per 10-min window
+let HighEntropyThreshold = 3.8;    // Bits of entropy — above 3.8 suggests encoded data
+let AllowedHighEntropyDomains = dynamic([
+    "amazonaws.com", "azureedge.net", "cloudfront.net",
+    "akamaitechnologies.com", "fastly.com", "akamaized.net",
+    "1e100.net"
+]);
+
+// DNS events — works with both DnsEvents table and MDE's DeviceNetworkEvents (DNS mode)
+let DnsData =
+    DnsEvents
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where QueryType == "A" or QueryType == "TXT" or isempty(QueryType)
+    | extend
+        // Extract the full queried name and split into labels
+        FQDN         = tolower(Name),
+        Labels       = split(tolower(Name), "."),
+        LabelCount   = array_length(split(tolower(Name), "."))
+    | extend
+        ParentDomain = strcat(tostring(Labels[LabelCount-2]), ".", tostring(Labels[LabelCount-1])),
+        SubLabel     = tostring(Labels[0])            // Leftmost label (most likely to carry data)
+    | project TimeGenerated, Computer, FQDN, ParentDomain, SubLabel, LabelCount;
+
+// Signal 1: Long subdomain labels
+let LongLabelHits =
+    DnsData
+    | where strlen(SubLabel) >= LongLabelThreshold
+    | where ParentDomain !in (AllowedHighEntropyDomains)
+    | summarize
+        LongLabelCount = count(),
+        SampleFQDNs    = make_set(FQDN, 5)
+        by Computer, ParentDomain
+    | extend Signal = "LongSubdomainLabel";
+
+// Signal 2: High query rate to single parent domain
+let HighRateHits =
+    DnsData
+    | summarize QueryCount = count() by Computer, ParentDomain, bin(TimeGenerated, 10m)
+    | where QueryCount >= HighRateThreshold
+    | summarize
+        MaxBurstRate   = max(QueryCount),
+        HighRateBursts = count()
+        by Computer, ParentDomain
+    | extend Signal = "HighQueryRate";
+
+// Signal 3: High subdomain entropy (Shannon approximation via char frequency)
+// KQL doesn't have native entropy, so we approximate using unique char ratio in the label
+let HighEntropyHits =
+    DnsData
+    | where strlen(SubLabel) >= 12          // Too-short labels have misleading entropy
+    | extend
+        UniqueChars    = array_length(make_set(split(SubLabel, ""), 50)),
+        LabelLen       = strlen(SubLabel),
+        // Ratio of unique chars to total — a rough proxy for character entropy
+        UniqueRatio    = toreal(array_length(make_set(split(SubLabel, ""), 50))) / toreal(strlen(SubLabel))
+    | where UniqueRatio > 0.75              // >75% unique chars = high-entropy string
+    | where ParentDomain !in (AllowedHighEntropyDomains)
+    | summarize
+        HighEntropyCount = count(),
+        SampleLabels     = make_set(SubLabel, 5)
+        by Computer, ParentDomain
+    | extend Signal = "HighEntropySubdomain";
+
+// Score: count how many distinct signals fired per (Computer, ParentDomain)
+union LongLabelHits, HighRateHits, HighEntropyHits
+| summarize
+    Signals        = make_set(Signal, 5),
+    SignalCount    = dcount(Signal),
+    MaxBurstRate   = max(MaxBurstRate),
+    LongLabelCount = max(LongLabelCount),
+    HighEntropyCnt = max(HighEntropyCount),
+    SampleFQDNs    = make_set(SampleFQDNs, 10)
+    by Computer, ParentDomain
+| extend RiskTier = case(
+    SignalCount >= 3, "Critical",
+    SignalCount == 2, "High",
+                      "Medium"
+  )
+| project-reorder
+    RiskTier, Computer, ParentDomain, SignalCount, Signals,
+    MaxBurstRate, LongLabelCount, HighEntropyCnt, SampleFQDNs
+| order by SignalCount desc, MaxBurstRate desc

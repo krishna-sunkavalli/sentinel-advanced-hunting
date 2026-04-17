@@ -1,0 +1,87 @@
+// Title:       New Privileged Role Assignment — Direct or PIM-Eligible
+// Description: Detects role assignments to high-privilege Entra ID roles, both direct
+//              (permanent) and PIM-eligible. Enriches results with the assigning actor's
+//              entity data from IdentityInfo (department, job title, country) to help
+//              identify whether the assignment was done by an expected identity team
+//              member or by an account outside the normal administrators group.
+//              Also surfaces assignments made via API/automation (no user agent) versus
+//              portal-driven assignments.
+// MITRE ATT&CK: Persistence | T1098.003 - Account Manipulation: Additional Cloud Roles
+// Data Sources: AuditLogs, IdentityInfo
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - HighPrivRoles list covers the roles most commonly abused in post-compromise scenarios;
+//     add roles relevant to your org (e.g., Intune Administrator, Teams Administrator)
+//   - Cross-reference AssignedToUPN against your IAM ticketing system to verify authorization
+//   - Assignments outside business hours with a non-portal UserAgent are the highest risk
+
+let LookbackWindow = 14d;
+let HighPrivRoles  = dynamic([
+    "Global Administrator",
+    "Privileged Role Administrator",
+    "Security Administrator",
+    "Exchange Administrator",
+    "SharePoint Administrator",
+    "Conditional Access Administrator",
+    "Authentication Administrator",
+    "Privileged Authentication Administrator",
+    "Application Administrator",
+    "Cloud Application Administrator",
+    "Hybrid Identity Administrator",
+    "Directory Synchronization Accounts",
+    "Partner Tier2 Support"
+]);
+
+AuditLogs
+| where TimeGenerated >= ago(LookbackWindow)
+| where Category == "RoleManagement"
+| where OperationName in (
+    "Add member to role",
+    "Add member to role completed (PIM activation)",
+    "Add eligible member to role",
+    "Add member to role outside PIM"
+  )
+| extend
+    RoleName       = tostring(TargetResources[0].displayName),
+    AssignedToUPN  = tostring(TargetResources[1].userPrincipalName),
+    AssignedToOID  = tostring(TargetResources[1].id),
+    ActorUPN       = tostring(InitiatedBy.user.userPrincipalName),
+    ActorOID       = tostring(InitiatedBy.user.id),
+    ActorIP        = tostring(InitiatedBy.user.ipAddress),
+    AssignmentType = iff(OperationName has "eligible", "PIM-Eligible", "Direct-Permanent")
+| where RoleName in (HighPrivRoles)
+// Enrich the actor with IdentityInfo (department, job title) to flag unexpected assigners
+| join kind=leftouter (
+    IdentityInfo
+    | where TimeGenerated >= ago(LookbackWindow)
+    | summarize arg_max(TimeGenerated, Department, JobTitle, AccountCountry)
+        by AccountUPN
+) on $left.ActorUPN == $right.AccountUPN
+| join kind=leftouter (
+    // Also enrich the target user being assigned the role
+    IdentityInfo
+    | where TimeGenerated >= ago(LookbackWindow)
+    | summarize arg_max(TimeGenerated, Department, JobTitle)
+        by AccountUPN
+    | project-rename
+        AssigneeDepartment = Department,
+        AssigneeJobTitle   = JobTitle
+) on $left.AssignedToUPN == $right.AccountUPN
+| extend
+    IsWeekend       = iff(dayofweek(TimeGenerated) in (0d, 6d), true, false),
+    IsAfterHours    = iff(hourofday(TimeGenerated) < 7 or hourofday(TimeGenerated) >= 19, true, false),
+    UserAgentType   = iff(
+                         tostring(AdditionalDetails) has "Azure Portal" or
+                         tostring(AdditionalDetails) has "azure.com",
+                         "Portal",
+                         "API/Automation"
+                     )
+| project
+    TimeGenerated, RoleName, AssignmentType,
+    AssignedToUPN, AssigneeJobTitle, AssigneeDepartment,
+    ActorUPN, Department, JobTitle, AccountCountry,
+    ActorIP, UserAgentType, IsAfterHours, IsWeekend,
+    OperationName, CorrelationId
+| order by TimeGenerated desc

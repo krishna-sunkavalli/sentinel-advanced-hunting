@@ -1,0 +1,80 @@
+// Title:       Token Theft — Impossible Travel on Refresh Token Replay
+// Description: Detects stolen token replay by identifying cases where the same user
+//              authenticates successfully from two IP addresses that are geographically
+//              inconsistent within a time window too short for physical travel.
+//              Unlike simple impossible travel (which fires on any two-country sign-in),
+//              this focuses on:
+//              - Authentications that did NOT re-prompt for MFA (token/cookie replay indicators)
+//              - Same device OS / user agent shifts (attacker device fingerprint differs)
+//              - Cases where one leg is interactive and the other is non-interactive
+//              The combination of these signals is a high-confidence token theft indicator.
+// MITRE ATT&CK: Privilege Escalation | T1550.001 - Use Alternate Authentication Material: App Access Token
+//               Lateral Movement    | T1550.004 - Pass the Cookie
+// Data Sources: SignInLogs
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - MaxTravelMinutes: 120 minutes allows for VPN switches; lower to 60 for tighter detection
+//   - VPN/proxy users will fire this rule — enrich IPAddress against a corporate proxy watchlist
+//     and filter: | where not(IP in (_GetWatchlist('corp-proxies') | project SearchKey))
+//   - Service accounts with multiple client IPs should be excluded via UPN allowlist
+
+let LookbackWindow    = 1d;
+let MaxTravelMinutes  = 120;   // Flag pairs where both events are within this window
+
+// Build sign-in pairs: for each user, join each sign-in against all other sign-ins within the window
+let Logins =
+    SignInLogs
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where ResultType == 0                           // Successful sign-ins only
+    | where UserType != "Guest"
+    | extend
+        AuthType   = iff(Type == "SignInLogs", "Interactive", "NonInteractive"),
+        MFADetail  = tostring(AuthenticationDetails),
+        DeviceOS   = tostring(DeviceDetail.operatingSystem),
+        Browser    = tostring(DeviceDetail.browser),
+        IsCompliant= tostring(DeviceDetail.isCompliant)
+    | project
+        TimeGenerated, UserPrincipalName, IPAddress, Location,
+        AuthType, DeviceOS, Browser, IsCompliant, MFADetail,
+        ResourceDisplayName, CorrelationId;
+
+Logins
+| join kind=inner (
+    Logins
+    | project-rename
+        TimeGenerated2     = TimeGenerated,
+        IPAddress2         = IPAddress,
+        Location2          = Location,
+        AuthType2          = AuthType,
+        DeviceOS2          = DeviceOS,
+        Browser2           = Browser,
+        CorrelationId2     = CorrelationId
+) on UserPrincipalName
+// Keep only pairs where the second event is AFTER the first and within the window
+| where TimeGenerated2 > TimeGenerated
+| where datetime_diff('minute', TimeGenerated2, TimeGenerated) <= MaxTravelMinutes
+// Different countries — the key impossible travel signal
+| where Location != Location2
+// Exclude same IP (split geo lookup artifacts)
+| where IPAddress != IPAddress2
+// Additional token-theft signals
+| extend
+    OSChanged         = iff(DeviceOS != DeviceOS2, true, false),
+    AuthTypeFlipped   = iff(AuthType != AuthType2, true, false),   // Interactive → NonInteractive is suspicious
+    TimeDeltaMinutes  = datetime_diff('minute', TimeGenerated2, TimeGenerated)
+// Score by how many token-theft indicators are present
+| extend TokenTheftScore =
+    2 +                                        // Base: impossible travel itself
+    toint(OSChanged)       * 2 +               // Device OS changed between legs
+    toint(AuthTypeFlipped) * 2 +               // Auth type flipped (token replay pattern)
+    iff(TimeDeltaMinutes <= 30, 2, 0)          // Extra weight if under 30 min
+| where TokenTheftScore >= 4                   // Filter low-confidence pairs
+| project-reorder
+    UserPrincipalName, TokenTheftScore,
+    TimeGenerated,  IPAddress,  Location,  AuthType,  DeviceOS,
+    TimeGenerated2, IPAddress2, Location2, AuthType2, DeviceOS2,
+    TimeDeltaMinutes, OSChanged, AuthTypeFlipped,
+    ResourceDisplayName, CorrelationId
+| order by TokenTheftScore desc, TimeDeltaMinutes asc

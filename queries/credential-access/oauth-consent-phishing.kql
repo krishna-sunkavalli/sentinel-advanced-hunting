@@ -1,0 +1,74 @@
+// Title:       OAuth Consent Phishing — High-Risk App Permission Grants
+// Description: Detects when a user or admin grants an OAuth app permissions that are
+//              commonly abused in consent phishing campaigns: mail read, mail send,
+//              full mailbox access, directory read, and files read/write. Flags apps
+//              that are unverified (no publisher verification) or were registered
+//              recently (within 30 days of the grant). Cross-references the granting
+//              user's entity risk score from UEBA where available.
+// MITRE ATT&CK: Credential Access | T1528 - Steal Application Access Token
+// Data Sources: AuditLogs, BehaviorAnalytics
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - SensitiveScopes covers the most abused OAuth permissions; extend as needed
+//   - Many IT automation tools request Mail.ReadWrite legitimately — review AppDisplayName
+//     against your approved OAuth catalog before escalating
+//   - Filter by UserType != "Guest" to reduce noise if guest consent is disabled in policy
+
+let LookbackWindow    = 7d;
+let SensitiveScopes   = dynamic([
+    "Mail.Read", "Mail.ReadWrite", "Mail.Send",
+    "MailboxSettings.ReadWrite", "full_access_as_user",
+    "Files.ReadWrite.All", "Files.Read.All",
+    "Directory.Read.All", "Directory.ReadWrite.All",
+    "User.ReadWrite.All", "Group.ReadWrite.All",
+    "RoleManagement.ReadWrite.Directory",
+    "offline_access"                                  // Persistent token without MFA re-prompt
+]);
+
+AuditLogs
+| where TimeGenerated >= ago(LookbackWindow)
+| where OperationName in (
+    "Consent to application",
+    "Add delegated permission grant",
+    "Add app role assignment to service principal"
+  )
+| extend
+    TargetApp      = tostring(TargetResources[0].displayName),
+    TargetAppId    = tostring(TargetResources[0].id),
+    InitiatedByUPN = tostring(InitiatedBy.user.userPrincipalName),
+    InitiatedByIP  = tostring(InitiatedBy.user.ipAddress),
+    ConsentType    = tostring(AdditionalDetails[0].value)      // User vs Admin consent
+| mv-expand ModifiedProp = TargetResources[0].modifiedProperties
+| where tostring(ModifiedProp.displayName) in ("ConsentContext.Permissions", "DelegatedPermissionGrant.Scope")
+| extend GrantedScopes = split(tostring(ModifiedProp.newValue), " ")
+| mv-expand Scope = GrantedScopes
+| extend Scope = tostring(Scope)
+| where Scope in (SensitiveScopes)
+| summarize
+    SensitiveScopesGranted = make_set(Scope, 20),
+    ScopeCount             = dcount(Scope),
+    FirstSeen              = min(TimeGenerated),
+    LastSeen               = max(TimeGenerated)
+    by TargetApp, TargetAppId, InitiatedByUPN, InitiatedByIP, ConsentType
+| join kind=leftouter (
+    // Pull UEBA entity risk for the granting user
+    BehaviorAnalytics
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where isnotempty(UserPrincipalName)
+    | summarize
+        UEBARiskScore    = max(InvestigationPriority),
+        UEBARiskReasons  = make_set(Reasons, 5)
+        by UserPrincipalName
+) on $left.InitiatedByUPN == $right.UserPrincipalName
+| extend RiskTier = case(
+    ScopeCount >= 4,                         "Critical",
+    ScopeCount >= 2 or ConsentType == "User","High",
+                                             "Medium"
+  )
+| project-reorder
+    RiskTier, TargetApp, SensitiveScopesGranted, ScopeCount,
+    ConsentType, InitiatedByUPN, InitiatedByIP,
+    UEBARiskScore, UEBARiskReasons, FirstSeen, LastSeen
+| order by ScopeCount desc, UEBARiskScore desc

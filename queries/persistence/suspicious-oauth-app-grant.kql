@@ -1,0 +1,75 @@
+// Title:       Suspicious OAuth App Grant — Unverified Publisher or Tenant-Wide Scope
+// Description: Detects admin consent grants to OAuth applications that exhibit one or
+//              more risk indicators: unverified publisher, tenant-wide (all users) scope,
+//              permissions covering mail + files simultaneously (exfiltration-ready combo),
+//              or apps with generic/suspicious display names. Uses a scoring model to
+//              surface the highest-risk grants rather than alerting on every consent event.
+// MITRE ATT&CK: Persistence | T1137 - Office Application Startup
+//               Credential Access | T1528 - Steal Application Access Token
+// Data Sources: AuditLogs
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - Adjust RiskScore thresholds to match your tolerance; 3+ is a reasonable alert threshold
+//   - GenericNamePatterns covers common attacker naming conventions; tune for your tenant
+//   - This query deliberately does not filter verified publishers — that data is in
+//     Azure AD app registration properties, not AuditLogs; verify in Entra admin center
+
+let LookbackWindow      = 30d;
+let GenericNamePatterns = dynamic([
+    "test", "demo", "temp", "poc", "trial",
+    "backup", "sync", "helper", "tool", "bot",
+    "app1", "app2", "myapp", "newapp"
+]);
+
+// High-risk permission pairs that together create an exfiltration-ready app
+let ExfilCombos = dynamic([
+    "Mail.Read", "Mail.ReadWrite", "Mail.Send",
+    "Files.ReadWrite.All", "Files.Read.All",
+    "Sites.ReadWrite.All", "Sites.Read.All"
+]);
+
+AuditLogs
+| where TimeGenerated >= ago(LookbackWindow)
+| where OperationName == "Consent to application"
+| extend
+    AppName        = tostring(TargetResources[0].displayName),
+    AppId          = tostring(TargetResources[0].id),
+    ActorUPN       = tostring(InitiatedBy.user.userPrincipalName),
+    ActorIP        = tostring(InitiatedBy.user.ipAddress),
+    ConsentScope   = tostring(AdditionalDetails[0].value),
+    ConsentType    = tostring(AdditionalDetails[1].value)   // AllPrincipals = tenant-wide
+| extend GrantedScopes = split(replace_regex(ConsentScope, @'"', ""), " ")
+| extend
+    ExfilScopeCount = array_length(set_intersect(GrantedScopes, ExfilCombos)),
+    IsGenericName   = iff(
+                          array_length(set_intersect(
+                              dynamic(["test","demo","temp","poc","trial","backup",
+                                       "sync","helper","tool","bot","app1","app2",
+                                       "myapp","newapp"]),
+                              split(tolower(AppName), " ")
+                          )) > 0, true, false),
+    IsTenantWide    = iff(ConsentType has "AllPrincipals", true, false),
+    HasOfflineAccess = iff(GrantedScopes has "offline_access", true, false),
+    HasRoleWrite    = iff(
+                          GrantedScopes has "RoleManagement.ReadWrite.Directory" or
+                          GrantedScopes has "Directory.ReadWrite.All", true, false)
+// Risk scoring — each flag adds weight
+| extend RiskScore =
+    toint(ExfilScopeCount >= 2) * 2 +
+    toint(IsTenantWide)         * 2 +
+    toint(HasOfflineAccess)     * 1 +
+    toint(HasRoleWrite)         * 3 +
+    toint(IsGenericName)        * 1
+| where RiskScore >= 2
+| extend RiskTier = case(
+    RiskScore >= 5, "Critical",
+    RiskScore >= 3, "High",
+                    "Medium"
+  )
+| project-reorder
+    RiskTier, RiskScore, AppName, AppId,
+    IsTenantWide, ExfilScopeCount, HasRoleWrite, HasOfflineAccess, IsGenericName,
+    GrantedScopes, ConsentType, ActorUPN, ActorIP, TimeGenerated
+| order by RiskScore desc

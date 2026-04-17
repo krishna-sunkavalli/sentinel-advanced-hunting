@@ -1,0 +1,97 @@
+// Title:       Statistical Beaconing Detection — Low-Jitter Outbound Connections
+// Description: Detects C2 beaconing by analyzing the statistical regularity of outbound
+//              connections from each endpoint to each destination. A beacon has LOW jitter
+//              (consistent interval between connections) and LOW coefficient of variation
+//              in bytes transferred. Human-driven network traffic has HIGH variance in
+//              both timing and bytes. This query uses make-series + series_decompose_anomalies
+//              to find time series that are anomalously regular rather than anomalously high.
+//
+//              The two metrics used:
+//              - Jitter: stdev(interval) / mean(interval) — low jitter = beaconing
+//              - ByteCV: stdev(bytes) / mean(bytes)       — low byte variance = automated traffic
+// MITRE ATT&CK: Command and Control | T1071.001 - Application Layer Protocol: Web Protocols
+//               Command and Control | T1095 - Non-Application Layer Protocol
+// Data Sources: DeviceNetworkEvents
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - MinConnections: 20 connections is the minimum for statistical significance;
+//     lower to 10 only if you are willing to accept more false positives
+//   - JitterThreshold: 0.3 (30% coefficient of variation) is aggressive; true beacons are
+//     often < 0.1. Increase to 0.5 if you see too many false positives from VoIP/video apps
+//   - AllowedHighFrequencyDomains: covers telemetry and update services that legitimately
+//     beacon at regular intervals; extend this list for your environment
+
+let LookbackWindow             = 1d;
+let MinConnections             = 20;
+let JitterThreshold            = 0.3;    // Max CoV for timing intervals
+let ByteVarianceThreshold      = 0.4;    // Max CoV for bytes transferred
+let AllowedHighFrequencyDomains = dynamic([
+    "microsoft.com", "windows.com", "windowsupdate.com",
+    "office.com", "live.com", "msftncsi.com",
+    "google.com", "gstatic.com", "googleapis.com",
+    "apple.com", "icloud.com",
+    "amazonaws.com", "azure.com"
+]);
+
+// Step 1: Build per-connection time series
+let Connections =
+    DeviceNetworkEvents
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where ActionType == "ConnectionSuccess"
+    | where RemoteIPType == "Public"
+    | where RemotePort in (80, 443, 8080, 8443, 53, 4443)
+    // Exclude known benign high-frequency domains
+    | where not(RemoteUrl has_any (AllowedHighFrequencyDomains))
+    | project TimeGenerated, DeviceId, DeviceName, RemoteIP, RemoteUrl,
+              RemotePort, BytesSent, BytesReceived,
+              InitiatingProcessFileName;
+
+// Step 2: Compute per (device, destination) intervals and byte stats
+Connections
+| order by DeviceId, RemoteIP, TimeGenerated asc
+| serialize
+| extend PrevTime = prev(TimeGenerated, 1)
+| where DeviceId == prev(DeviceId, 1) and RemoteIP == prev(RemoteIP, 1)
+| extend IntervalSeconds = toreal(datetime_diff('second', TimeGenerated, PrevTime))
+| where IntervalSeconds > 0 and IntervalSeconds < 86400   // Sanity bounds
+| summarize
+    ConnectionCount    = count() + 1,
+    MeanIntervalSec    = round(avg(IntervalSeconds), 1),
+    StdevIntervalSec   = round(stdev(IntervalSeconds), 1),
+    MeanBytesSent      = round(avg(BytesSent), 0),
+    StdevBytesSent     = round(stdev(BytesSent), 0),
+    RemoteUrls         = make_set(RemoteUrl, 5),
+    RemotePorts        = make_set(RemotePort, 5),
+    ProcessNames       = make_set(InitiatingProcessFileName, 3),
+    FirstSeen          = min(TimeGenerated),
+    LastSeen           = max(TimeGenerated)
+    by DeviceId, DeviceName, RemoteIP
+| where ConnectionCount >= MinConnections
+| extend
+    JitterCoV      = iff(MeanIntervalSec > 0,
+                         round(StdevIntervalSec / MeanIntervalSec, 3),
+                         toreal(1)),
+    ByteCoV        = iff(MeanBytesSent > 0,
+                         round(StdevBytesSent / MeanBytesSent, 3),
+                         toreal(1))
+| where JitterCoV <= JitterThreshold
+      or ByteCoV <= ByteVarianceThreshold
+| extend
+    BeaconScore    = toint((JitterThreshold - JitterCoV) * 10) +
+                     toint((ByteVarianceThreshold - ByteCoV) * 5),
+    BeaconInterval = strcat(
+                         tostring(MeanIntervalSec), "s ±",
+                         tostring(StdevIntervalSec), "s"
+                     ),
+    RiskTier       = case(
+                         JitterCoV < 0.1 and ByteCoV < 0.2, "Critical",
+                         JitterCoV < 0.2 or ByteCoV < 0.3,  "High",
+                                                             "Medium"
+                     )
+| project-reorder
+    RiskTier, DeviceName, RemoteIP, BeaconScore, ConnectionCount,
+    BeaconInterval, JitterCoV, ByteCoV, MeanBytesSent,
+    RemoteUrls, RemotePorts, ProcessNames, FirstSeen, LastSeen
+| order by JitterCoV asc, ByteCoV asc

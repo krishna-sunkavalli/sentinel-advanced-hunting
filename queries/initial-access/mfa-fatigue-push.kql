@@ -1,0 +1,90 @@
+// Title:       MFA Fatigue / Push Spam — Eventual Approval After Rapid Denials
+// Description: Detects MFA push fatigue attacks where an attacker with valid credentials
+//              spams the target user with authentication prompts hoping the user approves
+//              out of frustration. The critical signal is NOT the initial failures — it's
+//              a SUCCESSFUL authentication that occurs shortly after a burst of MFA denials
+//              from the same IP. That eventual approval is the actual compromise event.
+//              Also surfaces cases where the approval came from a different IP than the
+//              denial stream — another strong token theft / SIM-swap indicator.
+// MITRE ATT&CK: Initial Access | T1078 - Valid Accounts
+//               Credential Access | T1621 - Multi-Factor Authentication Request Generation
+// Data Sources: SignInLogs
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - DenialThreshold: 3 consecutive MFA denials is a reliable floor; lower to 2 in
+//     environments with strict MFA policies where users rarely accidentally deny
+//   - WindowMinutes: 30 minutes covers most fatigue attacks; attackers who spread attempts
+//     over hours use a slower-burn approach that this rule does not catch
+//   - ResultType 500121 = "Authentication required" (MFA prompted); 50074 = "Strong auth required"
+
+let LookbackWindow   = 1d;
+let DenialThreshold  = 3;      // Consecutive MFA denials before an approval triggers this rule
+let WindowMinutes    = 30;     // Lookback window from approval to find preceding denials
+
+// MFA denial events — user explicitly denied or timed out
+let MFADenials =
+    SignInLogs
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where ResultType in (
+          "500121",   // Authentication required — MFA push denied
+          "50074",    // Strong auth required
+          "50076",    // Strong auth needed (based on CA policy)
+          "500133"    // MFA request expired or denied
+      )
+    | where AuthenticationRequirement == "multiFactorAuthentication"
+    | project
+        DenialTime = TimeGenerated,
+        UserPrincipalName,
+        DenialIP   = IPAddress,
+        DenialLocation = Location;
+
+// MFA approvals — successful interactive sign-in that completed MFA
+let MFAApprovals =
+    SignInLogs
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where ResultType == "0"
+    | where AuthenticationRequirement == "multiFactorAuthentication"
+    | where ConditionalAccessStatus == "success" or isempty(ConditionalAccessStatus)
+    | project
+        ApprovalTime  = TimeGenerated,
+        UserPrincipalName,
+        ApprovalIP    = IPAddress,
+        ApprovalLocation = Location,
+        ResourceDisplayName,
+        DeviceDetail,
+        CorrelationId;
+
+// Join: find approvals that were preceded by denials within the window
+MFAApprovals
+| join kind=inner (
+    MFADenials
+) on UserPrincipalName
+| where DenialTime < ApprovalTime
+| where datetime_diff('minute', ApprovalTime, DenialTime) <= WindowMinutes
+| summarize
+    DenialCount        = count(),
+    DenialIPs          = make_set(DenialIP, 10),
+    DenialLocations    = make_set(DenialLocation, 5),
+    FirstDenial        = min(DenialTime),
+    LastDenial         = max(DenialTime)
+    by UserPrincipalName, ApprovalTime, ApprovalIP, ApprovalLocation,
+       ResourceDisplayName, CorrelationId
+| where DenialCount >= DenialThreshold
+| extend
+    DenialToApprovalMin = datetime_diff('minute', ApprovalTime, LastDenial),
+    // Did the approval come from a DIFFERENT IP than the denials? (possible SIM-swap/token pass-off)
+    ApprovalFromDifferentIP = iff(ApprovalIP !in (DenialIPs), true, false),
+    RiskTier = case(
+        DenialCount >= 10 or ApprovalFromDifferentIP, "Critical",
+        DenialCount >= 5,                              "High",
+                                                       "Medium"
+    )
+| project-reorder
+    RiskTier, UserPrincipalName, DenialCount, DenialToApprovalMin,
+    ApprovalFromDifferentIP,
+    FirstDenial, LastDenial, ApprovalTime,
+    DenialIPs, ApprovalIP, DenialLocations, ApprovalLocation,
+    ResourceDisplayName, CorrelationId
+| order by DenialCount desc, ApprovalFromDifferentIP desc

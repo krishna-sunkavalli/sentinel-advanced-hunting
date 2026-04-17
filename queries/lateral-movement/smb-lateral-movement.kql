@@ -1,0 +1,104 @@
+// Title:       SMB Lateral Movement — Remote Execution via PsExec, WMI, and DCOM
+// Description: Detects lateral movement using remote execution techniques that rely on
+//              SMB or DCOM: PsExec, WMI execution, DCOM-based tool invocation, and
+//              remote service creation. Correlates DeviceProcessEvents (process tree) with
+//              DeviceNetworkEvents (outbound SMB connections) to require BOTH a suspicious
+//              process AND a network connection to an internal target — significantly
+//              reducing false positives from benign WMI use.
+// MITRE ATT&CK: Lateral Movement | T1021.002 - Remote Services: SMB/Windows Admin Shares
+//               Lateral Movement | T1021.003 - Remote Services: DCOM
+//               Lateral Movement | T1047 - Windows Management Instrumentation
+// Data Sources: DeviceProcessEvents, DeviceNetworkEvents
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - AdminShares (C$, ADMIN$, IPC$) accessed from non-admin workstations is high signal;
+//     from jump hosts or IT systems it is expected — maintain a JumpHostDevices watchlist
+//   - WMI invocations from monitoring tools (SCCM, WS management) will generate FPs;
+//     filter by InitiatingProcessFileName != "sccmexec.exe" etc.
+//   - TargetSubnet should be adjusted to your internal subnet space
+
+let LookbackWindow = 1d;
+let TargetSubnets  = dynamic(["10.", "172.16.", "172.17.", "192.168."]);
+let LateralMoveTools = dynamic([
+    "psexec.exe", "psexec64.exe",
+    "wmic.exe",
+    "wmiprvse.exe",
+    "mmc.exe",           // DCOM MMC snap-in abuse
+    "dllhost.exe",       // DCOM host
+    "msbuild.exe",       // Occasionally used for DCOM abuse
+    "wscript.exe", "cscript.exe"
+]);
+let SuspiciousParents = dynamic([
+    "cmd.exe", "powershell.exe", "pwsh.exe",
+    "wscript.exe", "cscript.exe", "mshta.exe",
+    "regsvr32.exe", "rundll32.exe", "wmic.exe"
+]);
+let AdminShares = dynamic(["\\\\.*\\\\(C|ADMIN|IPC)\\$"]);
+
+// Suspicious remote execution processes
+let SuspiciousProcs =
+    DeviceProcessEvents
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where FileName in~ (LateralMoveTools)
+        or InitiatingProcessFileName in~ (SuspiciousParents)
+    | where ProcessCommandLine has_any ("\\\\", "/node:", "-s ", "//", "127.0.0")
+          or ProcessCommandLine matches regex @"\\\\.+\\[Cc]\$"
+          or ProcessCommandLine has "/accepteula"
+    | project
+        ProcTime           = TimeGenerated,
+        DeviceId,
+        DeviceName,
+        AccountName,
+        FileName,
+        ProcessCommandLine,
+        InitiatingProcessFileName,
+        InitiatingProcessCommandLine,
+        ProcessId;
+
+// Outbound SMB connections (port 445) from the same devices
+let OutboundSMB =
+    DeviceNetworkEvents
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where RemotePort == 445
+    | where RemoteIPType == "Private"
+    | extend StartsWithInternal = iff(
+          RemoteIP startswith "10." or
+          RemoteIP startswith "172.16." or
+          RemoteIP startswith "172.17." or
+          RemoteIP startswith "192.168.", true, false)
+    | where StartsWithInternal == true
+    | project
+        NetTime      = TimeGenerated,
+        DeviceId,
+        RemoteIP,
+        RemoteDeviceName,
+        InitiatingProcessFileName as NetProcName,
+        InitiatingProcessCommandLine as NetProcCmd;
+
+// Join: require both suspicious process AND SMB connection within 5 minutes on same device
+SuspiciousProcs
+| join kind=inner OutboundSMB on DeviceId
+| where abs(datetime_diff('minute', ProcTime, NetTime)) <= 5
+| summarize
+    EventCount     = count(),
+    TargetHosts    = make_set(RemoteIP, 10),
+    TargetDevices  = make_set(RemoteDeviceName, 10),
+    Tools          = make_set(FileName, 5),
+    CommandLines   = make_set(ProcessCommandLine, 5),
+    FirstSeen      = min(ProcTime),
+    LastSeen       = max(ProcTime)
+    by DeviceName, AccountName, InitiatingProcessFileName
+| extend UniqueTargets = array_length(TargetHosts)
+| extend TechniqueHint = case(
+    Tools has "psexec",           "PsExec Remote Execution",
+    Tools has "wmic",             "WMI Lateral Movement",
+    Tools has "dllhost",          "DCOM Abuse",
+    Tools has "mmc",              "MMC DCOM Abuse",
+                                  "Remote Execution (Generic)"
+  )
+| project-reorder
+    DeviceName, AccountName, TechniqueHint, UniqueTargets,
+    Tools, TargetHosts, CommandLines, FirstSeen, LastSeen
+| order by UniqueTargets desc

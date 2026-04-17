@@ -1,0 +1,97 @@
+// Title:       Audit Log Tampering — Event Log Clear, Audit Policy Disable, and Agent Silence
+// Description: Multi-signal detection for attacker attempts to blind defenders by disrupting
+//              log collection. Combines four distinct tampering patterns into a scored result:
+//              (1) Windows Event Log cleared (Security 1102, System 104)
+//              (2) Audit policy modified to reduce log coverage (4719)
+//              (3) Sentinel / AMA agent heartbeat gap > 30 minutes
+//              (4) MDE's own tamper protection disabled or Defender stopped via process
+//              Correlates all four signals per device to surface combined tampering chains.
+// MITRE ATT&CK: Defense Evasion | T1070.001 - Indicator Removal: Clear Windows Event Logs
+//               Defense Evasion | T1562.002 - Impair Defenses: Disable Windows Event Logging
+//               Defense Evasion | T1562.001 - Impair Defenses: Disable or Modify Tools
+// Data Sources: SecurityEvent, Heartbeat, DeviceProcessEvents
+// Author:      Krish | github.com/krishna-sunkavalli
+// Last Updated: 2026-04-17
+//
+// Tuning Notes:
+//   - Event 104 fires during legitimate Windows Update disk cleanup; correlate with
+//     patch management windows before escalating
+//   - Heartbeat gaps under 2 hours are common in poorly resourced VMs; focus on
+//     devices where the gap coincides with another tampering signal
+//   - "Stop defender" commands via DeviceProcessEvents fire on some endpoint management tools
+
+let LookbackWindow      = 7d;
+let HeartbeatGapMinutes = 30;
+
+// Signal 1: Event log cleared
+let EventLogCleared =
+    SecurityEvent
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where EventID in (1102, 104)                     // 1102=Security log cleared, 104=System log cleared
+    | extend TamperType = "EventLogCleared"
+    | project TimeGenerated, Computer, Account, TamperType, EventID,
+              Detail = strcat("EventID ", tostring(EventID), " — log cleared by: ", Account);
+
+// Signal 2: Audit policy changed (reduces log coverage)
+let AuditPolicyModified =
+    SecurityEvent
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where EventID == 4719                             // System audit policy was changed
+    | extend TamperType = "AuditPolicyModified"
+    | project TimeGenerated, Computer, Account, TamperType, EventID,
+              Detail = strcat("Audit policy changed by: ", Account);
+
+// Signal 3: MMA/AMA agent heartbeat gap
+let HeartbeatGaps =
+    Heartbeat
+    | where TimeGenerated >= ago(LookbackWindow)
+    | summarize LastHeartbeat = max(TimeGenerated) by Computer
+    | where LastHeartbeat < ago(HeartbeatGapMinutes * 1m)
+    | extend TamperType = "AgentHeartbeatGap",
+             Account    = "",
+             EventID    = toint(0),
+             Detail     = strcat("Last heartbeat: ", tostring(LastHeartbeat),
+                                 " (", tostring(datetime_diff('minute', now(), LastHeartbeat)),
+                                 " min ago)")
+    | project TimeGenerated = LastHeartbeat, Computer, Account, TamperType, EventID, Detail;
+
+// Signal 4: Defender / security tool stopped via process command
+let DefenderStopped =
+    DeviceProcessEvents
+    | where TimeGenerated >= ago(LookbackWindow)
+    | where ProcessCommandLine has_any (
+          "sc stop WinDefend",
+          "sc stop MsMpSvc",
+          "net stop WinDefend",
+          "Set-MpPreference -DisableRealtimeMonitoring",
+          "taskkill /im MsMpEng",
+          "sc config WinDefend start=disabled"
+      )
+    | extend TamperType = "DefenderDisabled",
+             Computer   = DeviceName,
+             Account    = AccountName,
+             EventID    = toint(0),
+             Detail     = strcat("Process: ", FileName, " | CMD: ", ProcessCommandLine)
+    | project TimeGenerated, Computer, Account, TamperType, EventID, Detail;
+
+// Union all signals and score per device
+union EventLogCleared, AuditPolicyModified, HeartbeatGaps, DefenderStopped
+| summarize
+    TamperSignals    = make_set(TamperType, 10),
+    TamperDetails    = make_set(Detail, 10),
+    SignalCount      = dcount(TamperType),
+    FirstSeen        = min(TimeGenerated),
+    LastSeen         = max(TimeGenerated),
+    AccountsInvolved = make_set(Account, 5)
+    by Computer
+| extend TamperScore = SignalCount * 2     // More distinct signal types = higher confidence
+| extend RiskTier = case(
+    TamperScore >= 6, "Critical",
+    TamperScore >= 4, "High",
+    TamperScore >= 2, "Medium",
+                      "Low"
+  )
+| project-reorder
+    RiskTier, Computer, TamperScore, TamperSignals, SignalCount,
+    AccountsInvolved, TamperDetails, FirstSeen, LastSeen
+| order by TamperScore desc
